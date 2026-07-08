@@ -21,11 +21,14 @@ package spanner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"cloud.google.com/go/spanner"
+	databasepb "cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
 	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
 	"github.com/google/uuid"
 	"google.golang.org/api/iterator"
@@ -51,6 +54,12 @@ type (
 	migration struct {
 		Version int64
 		Dirty   bool
+	}
+
+	migrationRecord struct {
+		Version     int64
+		Dirty       bool
+		OperationID spanner.NullString
 	}
 )
 
@@ -398,6 +407,241 @@ func TestSetSchemaMigrationVersion(t *testing.T) {
 	ensureMigrationVersionRecord(t, ctx, client, int64(nextVersion), nextDirty)
 }
 
+func TestExecuteMigrationsResumesCompletedDDLOperation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	if err := client.EnsureMigrationTable(ctx, migrationTable); err != nil {
+		t.Fatalf("failed to ensure migration table: %v", err)
+	}
+
+	// to ensure partitioned-dml (000003.sql) will be applied correctly, insert a row before migration.
+	_, err := client.spannerClient.Apply(
+		ctx,
+		[]*spanner.Mutation{
+			spanner.Insert(singerTable, []string{"SingerID", "FirstName"}, []interface{}{"1", "foo"}),
+		},
+	)
+	if err != nil {
+		t.Fatalf("failed to apply mutation: %v", err)
+	}
+
+	migrations, err := ReadMigrations(ctx, "testdata/migrations")
+	if err != nil {
+		t.Fatalf("failed to load migrations: %v", err)
+	}
+
+	simulateInterruptedDDLMigration(t, ctx, client, migrations, 2)
+
+	// The dirty version must be resumed via the stored operation ID and the
+	// remaining migrations applied as usual.
+	if err := client.ExecuteMigrations(ctx, migrations, len(migrations), migrationTable, PriorityTypeUnspecified, nil); err != nil {
+		t.Fatalf("failed to execute migration with resumable operation: %v", err)
+	}
+
+	ensureMigrationColumn(t, ctx, client, "LastName", "STRING(MAX)", "NO")
+
+	record := readMigrationRecord(t, ctx, client, 5)
+	if record.Dirty {
+		t.Errorf("database version must not be dirty after resumed migration")
+	}
+	if record.OperationID.Valid {
+		t.Errorf("OperationID must be cleared after a version is marked clean, but got %q", record.OperationID.StringVal)
+	}
+
+	// ensure 000005.sql has been applied after the resumed version.
+	if _, err := client.spannerClient.Single().ReadRow(ctx, singerTable, spanner.Key{"2"}, []string{"SingerID"}); err != nil {
+		t.Errorf("failed to read row inserted by migration after resumed version: %v", err)
+	}
+}
+
+func TestExecuteMigrationsResumedMigrationCountsTowardLimit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	if err := client.EnsureMigrationTable(ctx, migrationTable); err != nil {
+		t.Fatalf("failed to ensure migration table: %v", err)
+	}
+
+	migrations, err := ReadMigrations(ctx, "testdata/migrations")
+	if err != nil {
+		t.Fatalf("failed to load migrations: %v", err)
+	}
+
+	simulateInterruptedDDLMigration(t, ctx, client, migrations, 2)
+
+	// The resumed version counts as one applied migration, so limit 1 must
+	// stop right after it without applying version 3 and later.
+	if err := client.ExecuteMigrations(ctx, migrations, 1, migrationTable, PriorityTypeUnspecified, nil); err != nil {
+		t.Fatalf("failed to execute migration with resumable operation: %v", err)
+	}
+
+	record := readMigrationRecord(t, ctx, client, 2)
+	if record.Dirty {
+		t.Errorf("database version must not be dirty after resumed migration")
+	}
+
+	// version 4 must not have been applied.
+	ensureMigrationColumn(t, ctx, client, "LastName", "STRING(MAX)", "YES")
+}
+
+func TestExecuteMigrationsDirtyWithoutOperationID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tests := map[string]struct {
+		ensureTable bool
+	}{
+		"table with OperationID column":    {ensureTable: true},
+		"legacy table without OperationID": {ensureTable: false},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, done := testClientWithDatabase(t, ctx)
+			defer done()
+
+			if test.ensureTable {
+				if err := client.EnsureMigrationTable(ctx, migrationTable); err != nil {
+					t.Fatalf("failed to ensure migration table: %v", err)
+				}
+			}
+
+			_, err := client.spannerClient.Apply(
+				ctx,
+				[]*spanner.Mutation{
+					spanner.Insert(migrationTable, []string{"Version", "Dirty"}, []interface{}{2, true}),
+				},
+			)
+			if err != nil {
+				t.Fatalf("failed to apply mutation: %v", err)
+			}
+
+			migrations, err := ReadMigrations(ctx, "testdata/migrations")
+			if err != nil {
+				t.Fatalf("failed to load migrations: %v", err)
+			}
+
+			err = client.ExecuteMigrations(ctx, migrations, len(migrations), migrationTable, PriorityTypeUnspecified, nil)
+			var se *Error
+			if !errors.As(err, &se) || se.Code != ErrorCodeMigrationVersionDirty {
+				t.Fatalf("want migration version dirty error, but got: %v", err)
+			}
+		})
+	}
+}
+
+func TestExecuteMigrationsDirtyWithUnknownOperationID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	if err := client.EnsureMigrationTable(ctx, migrationTable); err != nil {
+		t.Fatalf("failed to ensure migration table: %v", err)
+	}
+
+	operationID := client.config.URL() + "/operations/wrenchdoesnotexist"
+	_, err := client.spannerClient.Apply(
+		ctx,
+		[]*spanner.Mutation{
+			spanner.Insert(migrationTable, []string{"Version", "Dirty", "OperationID"}, []interface{}{2, true, operationID}),
+		},
+	)
+	if err != nil {
+		t.Fatalf("failed to apply mutation: %v", err)
+	}
+
+	migrations, err := ReadMigrations(ctx, "testdata/migrations")
+	if err != nil {
+		t.Fatalf("failed to load migrations: %v", err)
+	}
+
+	err = client.ExecuteMigrations(ctx, migrations, len(migrations), migrationTable, PriorityTypeUnspecified, nil)
+	var se *Error
+	if !errors.As(err, &se) || se.Code != ErrorCodeWaitOperation {
+		t.Fatalf("want wait operation error, but got: %v", err)
+	}
+
+	// The version must remain dirty and keep the operation ID for inspection.
+	record := readMigrationRecord(t, ctx, client, 2)
+	if !record.Dirty {
+		t.Errorf("database version must remain dirty when the operation cannot be found")
+	}
+	if want, got := operationID, record.OperationID.StringVal; want != got {
+		t.Errorf("want operation ID %q, but got %q", want, got)
+	}
+}
+
+func TestExecuteMigrationsStoresOperationIDForFailedDDL(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	if err := client.EnsureMigrationTable(ctx, migrationTable); err != nil {
+		t.Fatalf("failed to ensure migration table: %v", err)
+	}
+
+	// Add a nullable column and a row violating the NOT NULL constraint
+	// applied below, so the DDL operation starts fine but fails while wrench
+	// waits for its completion.
+	if err := client.ApplyDDL(ctx, []string{"ALTER TABLE Singers ADD COLUMN LastName STRING(MAX)"}, nil); err != nil {
+		t.Fatalf("failed to apply ddl: %v", err)
+	}
+	_, err := client.spannerClient.Apply(
+		ctx,
+		[]*spanner.Mutation{
+			spanner.Insert(singerTable, []string{"SingerID", "FirstName"}, []interface{}{"1", "foo"}),
+		},
+	)
+	if err != nil {
+		t.Fatalf("failed to apply mutation: %v", err)
+	}
+
+	migrations := Migrations{
+		{
+			Version:    2,
+			Statements: []string{"ALTER TABLE Singers ALTER COLUMN LastName STRING(MAX) NOT NULL"},
+			kind:       statementKindDDL,
+		},
+	}
+
+	if err := client.ExecuteMigrations(ctx, migrations, len(migrations), migrationTable, PriorityTypeUnspecified, nil); err == nil {
+		t.Fatal("migration with failing DDL operation must return an error")
+	}
+
+	// The started operation ID must have been recorded with the dirty flag so
+	// a later run can report why the version is dirty.
+	record := readMigrationRecord(t, ctx, client, 2)
+	if !record.Dirty {
+		t.Errorf("database version must be dirty after failed migration")
+	}
+	if !record.OperationID.Valid || !strings.Contains(record.OperationID.StringVal, "/operations/") {
+		t.Fatalf("want a stored DDL operation ID, but got %q", record.OperationID.StringVal)
+	}
+
+	// Re-running keeps failing because the stored operation itself failed, and
+	// the version stays dirty for manual repair.
+	err = client.ExecuteMigrations(ctx, migrations, len(migrations), migrationTable, PriorityTypeUnspecified, nil)
+	var se *Error
+	if !errors.As(err, &se) || se.Code != ErrorCodeWaitOperation {
+		t.Fatalf("want wait operation error, but got: %v", err)
+	}
+	record = readMigrationRecord(t, ctx, client, 2)
+	if !record.Dirty {
+		t.Errorf("database version must remain dirty when the stored operation failed")
+	}
+}
+
 func TestEnsureMigrationTable(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -439,8 +683,88 @@ func TestEnsureMigrationTable(t *testing.T) {
 			if want, got := test.table, ta.TableName; want != got {
 				t.Errorf("want %s, but got %s", want, got)
 			}
+
+			// Both fresh and pre-existing tables must end up with the
+			// OperationID column used to resume interrupted DDL migrations.
+			ensureTableColumn(t, ctx, client, test.table, "OperationID")
 		})
 	}
+}
+
+func ensureTableColumn(t *testing.T, ctx context.Context, client *Client, tableName, columnName string) {
+	t.Helper()
+
+	ri := client.spannerClient.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT column_name FROM information_schema.columns WHERE table_catalog = '' AND table_schema = '' AND table_name = @table AND column_name = @column",
+		Params: map[string]interface{}{
+			"table":  tableName,
+			"column": columnName,
+		},
+	})
+	defer ri.Stop()
+
+	if _, err := ri.Next(); err != nil {
+		if errors.Is(err, iterator.Done) {
+			t.Errorf("table %s must have column %s", tableName, columnName)
+			return
+		}
+		t.Fatalf("failed to get column information: %v", err)
+	}
+}
+
+// simulateInterruptedDDLMigration reproduces the state left behind by a
+// wrench run that was killed while waiting for the DDL operation of the given
+// migration version: the operation was started on Spanner and its ID
+// recorded, but the version was never marked clean.
+func simulateInterruptedDDLMigration(t *testing.T, ctx context.Context, client *Client, migrations Migrations, version uint) {
+	t.Helper()
+
+	var target *Migration
+	for _, m := range migrations {
+		if m.Version == version {
+			target = m
+		}
+	}
+	if target == nil {
+		t.Fatalf("migrations must contain version %d", version)
+	}
+
+	op, err := client.spannerAdminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database:   client.config.URL(),
+		Statements: target.Statements,
+	})
+	if err != nil {
+		t.Fatalf("failed to start DDL operation: %v", err)
+	}
+	if err := op.Wait(ctx); err != nil {
+		t.Fatalf("failed to wait for DDL operation: %v", err)
+	}
+
+	_, err = client.spannerClient.Apply(
+		ctx,
+		[]*spanner.Mutation{
+			spanner.Insert(migrationTable, []string{"Version", "Dirty", "OperationID"}, []interface{}{int64(version), true, op.Name()}),
+		},
+	)
+	if err != nil {
+		t.Fatalf("failed to apply mutation: %v", err)
+	}
+}
+
+func readMigrationRecord(t *testing.T, ctx context.Context, client *Client, version int64) *migrationRecord {
+	t.Helper()
+
+	row, err := client.spannerClient.Single().ReadRow(ctx, migrationTable, spanner.Key{version}, []string{"Version", "Dirty", "OperationID"})
+	if err != nil {
+		t.Fatalf("failed to read migration record: %v", err)
+	}
+
+	record := &migrationRecord{}
+	if err := row.ToStruct(record); err != nil {
+		t.Fatalf("failed to convert row to struct: %v", err)
+	}
+
+	return record
 }
 
 func TestPriorityPBOf(t *testing.T) {

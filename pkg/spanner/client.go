@@ -223,6 +223,15 @@ func (c *Client) ApplyDDLFile(ctx context.Context, filename string, ddl []byte, 
 }
 
 func (c *Client) ApplyDDL(ctx context.Context, statements []string, protoDescriptors []byte) error {
+	op, err := c.startDDLOperation(ctx, statements, protoDescriptors)
+	if err != nil {
+		return err
+	}
+
+	return c.waitDDLOperation(ctx, op)
+}
+
+func (c *Client) startDDLOperation(ctx context.Context, statements []string, protoDescriptors []byte) (*databasev1.UpdateDatabaseDdlOperation, error) {
 	req := &databasepb.UpdateDatabaseDdlRequest{
 		Database:         c.config.URL(),
 		Statements:       statements,
@@ -231,14 +240,17 @@ func (c *Client) ApplyDDL(ctx context.Context, statements []string, protoDescrip
 
 	op, err := c.spannerAdminClient.UpdateDatabaseDdl(ctx, req)
 	if err != nil {
-		return &Error{
+		return nil, &Error{
 			Code: ErrorCodeUpdateDDL,
 			err:  err,
 		}
 	}
 
-	err = op.Wait(ctx)
-	if err != nil {
+	return op, nil
+}
+
+func (c *Client) waitDDLOperation(ctx context.Context, op *databasev1.UpdateDatabaseDdlOperation) error {
+	if err := op.Wait(ctx); err != nil {
 		return &Error{
 			Code: ErrorCodeWaitOperation,
 			err:  err,
@@ -331,6 +343,16 @@ func (c *Client) ApplyPartitionedDML(ctx context.Context, statements []string, p
 func (c *Client) ExecuteMigrations(ctx context.Context, migrations Migrations, limit int, tableName string, priorityType PriorityType, protoDescriptors []byte) error {
 	sort.Sort(migrations)
 
+	// Tables created before the OperationID column was introduced keep
+	// working without it, they just cannot resume interrupted DDL migrations.
+	hasOperationIDColumn, err := c.tableHasColumn(ctx, tableName, "OperationID")
+	if err != nil {
+		return &Error{
+			Code: ErrorCodeExecuteMigrations,
+			err:  err,
+		}
+	}
+
 	version, dirty, err := c.GetSchemaMigrationVersion(ctx, tableName)
 	if err != nil {
 		var se *Error
@@ -342,16 +364,45 @@ func (c *Client) ExecuteMigrations(ctx context.Context, migrations Migrations, l
 		}
 	}
 
+	var count int
 	if dirty {
-		return &Error{
-			Code: ErrorCodeMigrationVersionDirty,
-			err:  fmt.Errorf("database version: %d is dirty, please fix it", version),
+		operationID := ""
+		if hasOperationIDColumn {
+			operationID, err = c.getSchemaMigrationOperationID(ctx, tableName)
+			if err != nil {
+				return &Error{
+					Code: ErrorCodeExecuteMigrations,
+					err:  err,
+				}
+			}
 		}
+		if operationID == "" {
+			return &Error{
+				Code: ErrorCodeMigrationVersionDirty,
+				err:  fmt.Errorf("database version: %d is dirty, please fix it", version),
+			}
+		}
+
+		fmt.Printf("waiting for pending DDL operation %s of dirty database version %d\n", operationID, version)
+		op := c.spannerAdminClient.UpdateDatabaseDdlOperation(operationID)
+		if err := op.Wait(ctx); err != nil {
+			return &Error{
+				Code: ErrorCodeWaitOperation,
+				err:  fmt.Errorf("database version: %d is dirty and its DDL operation %s did not complete: %v, please fix it", version, operationID, err),
+			}
+		}
+		if err := c.SetSchemaMigrationVersion(ctx, version, false, tableName); err != nil {
+			return &Error{
+				Code: ErrorCodeExecuteMigrations,
+				err:  err,
+			}
+		}
+		fmt.Printf("%d/up (resumed)\n", version)
+		count++
 	}
 
-	var count int
 	for _, m := range migrations {
-		if limit == 0 {
+		if limit >= 0 && count >= limit {
 			break
 		}
 
@@ -368,7 +419,29 @@ func (c *Client) ExecuteMigrations(ctx context.Context, migrations Migrations, l
 
 		switch m.kind {
 		case statementKindDDL:
-			if err := c.ApplyDDL(ctx, m.Statements, protoDescriptors); err != nil {
+			if hasOperationIDColumn {
+				op, err := c.startDDLOperation(ctx, m.Statements, protoDescriptors)
+				if err != nil {
+					return &Error{
+						Code: ErrorCodeExecuteMigrations,
+						err:  err,
+					}
+				}
+				// Record the operation ID before waiting so an interrupted
+				// run can pick the operation up again.
+				if err := c.setSchemaMigrationVersion(ctx, m.Version, true, op.Name(), tableName); err != nil {
+					return &Error{
+						Code: ErrorCodeExecuteMigrations,
+						err:  err,
+					}
+				}
+				if err := c.waitDDLOperation(ctx, op); err != nil {
+					return &Error{
+						Code: ErrorCodeExecuteMigrations,
+						err:  err,
+					}
+				}
+			} else if err := c.ApplyDDL(ctx, m.Statements, protoDescriptors); err != nil {
 				return &Error{
 					Code: ErrorCodeExecuteMigrations,
 					err:  err,
@@ -409,9 +482,6 @@ func (c *Client) ExecuteMigrations(ctx context.Context, migrations Migrations, l
 		}
 
 		count++
-		if limit > 0 && count == limit {
-			break
-		}
 	}
 
 	if count == 0 {
@@ -456,15 +526,52 @@ func (c *Client) GetSchemaMigrationVersion(ctx context.Context, tableName string
 	return uint(v), dirty, nil
 }
 
+// getSchemaMigrationOperationID returns the DDL operation ID recorded for the
+// current version, or an empty string if none is recorded.
+func (c *Client) getSchemaMigrationOperationID(ctx context.Context, tableName string) (string, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT OperationID FROM ` + tableName + ` LIMIT 1`,
+	}
+	iter := c.spannerClient.Single().Query(ctx, stmt)
+	defer iter.Stop()
+
+	row, err := iter.Next()
+	if err != nil {
+		if errors.Is(err, iterator.Done) {
+			return "", nil
+		}
+		return "", &Error{
+			Code: ErrorCodeGetMigrationVersion,
+			err:  err,
+		}
+	}
+
+	var operationID spanner.NullString
+	if err := row.Columns(&operationID); err != nil {
+		return "", &Error{
+			Code: ErrorCodeGetMigrationVersion,
+			err:  err,
+		}
+	}
+
+	return operationID.StringVal, nil
+}
+
 func (c *Client) SetSchemaMigrationVersion(ctx context.Context, version uint, dirty bool, tableName string) error {
+	return c.setSchemaMigrationVersion(ctx, version, dirty, "", tableName)
+}
+
+func (c *Client) setSchemaMigrationVersion(ctx context.Context, version uint, dirty bool, operationID, tableName string) error {
 	_, err := c.spannerClient.ReadWriteTransaction(ctx, func(_ context.Context, tx *spanner.ReadWriteTransaction) error {
+		columns := []string{"Version", "Dirty"}
+		values := []interface{}{int64(version), dirty}
+		if operationID != "" {
+			columns = append(columns, "OperationID")
+			values = append(values, operationID)
+		}
 		m := []*spanner.Mutation{
 			spanner.Delete(tableName, spanner.AllKeys()),
-			spanner.Insert(
-				tableName,
-				[]string{"Version", "Dirty"},
-				[]interface{}{int64(version), dirty},
-			),
+			spanner.Insert(tableName, columns, values),
 		}
 		return tx.BufferWrite(m)
 	})
@@ -484,15 +591,51 @@ func (c *Client) EnsureMigrationTable(ctx context.Context, tableName string) err
 		return nil
 	})
 	if err == nil {
-		return nil
+		return c.ensureOperationIDColumn(ctx, tableName)
 	}
 
 	stmt := fmt.Sprintf(`CREATE TABLE %s (
     Version INT64 NOT NULL,
-    Dirty    BOOL NOT NULL
+    Dirty    BOOL NOT NULL,
+    OperationID STRING(MAX)
 	) PRIMARY KEY(Version)`, tableName)
 
 	return c.ApplyDDL(ctx, []string{stmt}, nil)
+}
+
+// ensureOperationIDColumn upgrades migration tables created by older wrench
+// versions that lack the OperationID column.
+func (c *Client) ensureOperationIDColumn(ctx context.Context, tableName string) error {
+	hasColumn, err := c.tableHasColumn(ctx, tableName, "OperationID")
+	if err != nil {
+		return err
+	}
+	if hasColumn {
+		return nil
+	}
+
+	stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN OperationID STRING(MAX)", tableName)
+	return c.ApplyDDL(ctx, []string{stmt}, nil)
+}
+
+func (c *Client) tableHasColumn(ctx context.Context, tableName, columnName string) (bool, error) {
+	ri := c.spannerClient.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT column_name FROM information_schema.columns WHERE table_catalog = '' AND table_schema = '' AND table_name = @table AND column_name = @column",
+		Params: map[string]interface{}{
+			"table":  tableName,
+			"column": columnName,
+		},
+	})
+	defer ri.Stop()
+
+	if _, err := ri.Next(); err != nil {
+		if errors.Is(err, iterator.Done) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return true, nil
 }
 
 func (c *Client) Close() error {

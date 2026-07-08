@@ -34,6 +34,7 @@ $ cat ./_examples/schema.sql
 CREATE TABLE SchemaMigrations (
   Version INT64 NOT NULL,
   Dirty BOOL NOT NULL,
+  OperationID STRING(MAX),
 ) PRIMARY KEY(Version);
 
 CREATE TABLE Singers (
@@ -107,6 +108,8 @@ $ wrench migrate up --directory ./_examples
 ```
 
 This executes migrations. This also creates `SchemaMigrations` table into your database to manage schema version if it does not exist.
+
+When a DDL migration is applied, wrench records the ID of the started [long-running Spanner operation](https://cloud.google.com/spanner/docs/manage-and-observe-long-running-operations) in the `OperationID` column of `SchemaMigrations`. If wrench is killed while waiting for the operation (e.g. a Kubernetes job timeout during a long backfill), the next `wrench migrate up` finds the recorded operation and waits for it to complete instead of failing with a dirty version error. The version is only reported as dirty and left for manual repair if there is no recorded operation or the operation itself failed. `SchemaMigrations` tables created by older wrench versions are upgraded with the `OperationID` column automatically on the next `wrench migrate up`.
 
 ### Apply single DDL/DML
 
